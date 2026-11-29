@@ -1,31 +1,60 @@
 # NPClientBridge
 
-Lets TrackIR connect to MSFS 2024 (and any other 64-bit TrackIR game) no matter which starts first, and reconnect if TrackIR5 is closed and reopened mid-flight.
+Lets TrackIR connect to MSFS 2024 (and other 64-bit TrackIR games) no matter which starts first, and reconnects if TrackIR5 is closed and reopened mid-flight.
+
+## Install
+
+1. Close the sim and any TrackIR games.
+2. Download `NPClientBridge-Setup-<version>.exe` from [Releases](https://github.com/pchimbolo/NPClientBridge/releases) and run it.
+3. The installer is not code-signed. If SmartScreen appears, click **More Info**, then **Run Anyway**.
+
+Requires the NaturalPoint TrackIR5 software on 64-bit Windows 10 or 11.
+
+- **After a TrackIR update:** the update puts the original DLL back. Run **Re-Apply After TrackIR Update** from the Start menu.
+- **Uninstall:** Settings > Apps > NPClientBridge. The original NaturalPoint DLL is restored.
 
 ## How It Works
 
-Games load `NPClient64.dll` from the TrackIR5 folder and handshake with TrackIR5.exe once at startup. If TrackIR5 isn't running, that handshake fails and the game never tries again.
+Games load `NPClient64.dll` from the TrackIR5 folder. They poll `NP_GetSignature` until TrackIR5 publishes its signature, then handshake once. If TrackIR5 isn't running, or is restarted later, the game never tries again.
 
 The bridge replaces `NPClient64.dll` with a proxy and renames the genuine DLL to `NPClient64_NP.dll`. The proxy forwards every call to the genuine DLL, tells the game the handshake succeeded, and replays the handshake whenever TrackIR5.exe appears. Head tracking data is passed through untouched.
 
-## Build / Install
+It also covers two MSFS quirks:
 
-1. `build.cmd` builds `bin\NPClient64.dll` (needs VS 2019 Build Tools).
-2. Close the sim, then run `install.cmd` (asks for admin).
-3. `uninstall.cmd` puts the original DLL back.
-
-Re-run `install.cmd` after any TrackIR software update, because the update restores the original DLL.
-
-## Installer (For Distribution)
-
-`build-installer.cmd` builds the DLL, then `installer\NPClientBridge.iss` (Inno Setup 7) into `dist\NPClientBridge-Setup-<version>.exe`. The version comes from `src\NPClientBridge.rc`.
-
-The installer shows an antivirus notice, finds TrackIR5 through the registry, backs up the genuine DLL, and adds Start menu shortcuts for "Re-Apply After TrackIR Update" and the config/log folder. Uninstalling from Settings > Apps restores the genuine DLL.
+- **Signature fallback:** if TrackIR5 is running but still reports a "Not Set" signature, the proxy returns TrackIR's standard signature so the game connects instead of waiting for a TrackIR5 restart.
+- **Double registration:** MSFS registers its window twice at startup. The second "already registered" reply is treated as connected, so no needless reconnect happens.
 
 ## Config And Log
 
-`C:\ProgramData\NPClientBridge\NPClientBridge.ini` is re-read live (no restart). The log is in the same folder.
+`C:\ProgramData\NPClientBridge\NPClientBridge.ini` is re-read live while a game runs. No restart needed.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `Enabled` | `1` | `0` = plain pass-through (for example, for games with anti-cheat) |
+| `Log` | `1` | Write `NPClientBridge.log` in the same folder |
+| `RetryMs` | `2000` | How often to check whether TrackIR5 started or stopped |
+| `ReloadAfterFailures` | `5` | Reload the genuine DLL after this many failed reconnects (`0` = never) |
+| `SignatureFallback` | `1` | Return the standard signature when TrackIR5 runs but reports "Not Set" |
+| `TrackIRProcess` | `TrackIR5.exe` | Process name to watch |
+
+The log records each handshake step, signature state changes, `NP_GetData` status changes and frame stalls. Include it when reporting a problem.
+
+## Build
+
+Needs VS 2019 Build Tools and Inno Setup 7.
+
+- `build.cmd` builds `bin\NPClient64.dll` and `bin\NPClientBridge-Reapply.exe`.
+- `build-installer.cmd` runs `build.cmd`, then builds `dist\NPClientBridge-Setup-<version>.exe` from `installer\NPClientBridge.iss`. The version comes from `src\NPClientBridge.rc`.
+- For local testing without the installer: close the sim, run `.\install.cmd` (asks for admin), and `.\uninstall.cmd` to restore the original DLL.
+
+## Version History
+
+- **1.0.2:** signature fallback, no reconnect on MSFS's double registration, more diagnostic logging.
+- **1.0.1:** standalone Re-Apply tool (replaces the installer copying itself), read-only "DLL in use" check, fewer antivirus flags.
+- **1.0.0:** first release.
 
 ## License
 
 MIT. See `LICENSE`.
+
+NPClientBridge is not affiliated with NaturalPoint. TrackIR is a trademark of NaturalPoint, Inc.
