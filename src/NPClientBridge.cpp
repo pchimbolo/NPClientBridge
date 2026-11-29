@@ -32,7 +32,14 @@ struct tir_signature {
 #pragma pack(pop)
 
 typedef int NPRESULT;
-enum { NP_OK = 0, NP_ERR_DLL_NOT_FOUND = 4 };
+enum { NP_OK = 0, NP_ERR_DLL_NOT_FOUND = 4, NP_ERR_ALREADY_REGISTERED = 7 };
+
+// TrackIR5's standard signature, as the genuine DLL returns it while TrackIR5
+// is publishing. Games poll NP_GetSignature and only connect once they see it.
+static const char kDllSignature[] =
+    "precise head tracking\n put your head into the game\n now go look around\n\n Copyright EyeControl Technologies";
+static const char kAppSignature[] =
+    "hardware camera\n software processing data\n track user movement\n\n Copyright EyeControl Technologies";
 
 typedef NPRESULT (*fn_void)(void);
 typedef NPRESULT (*fn_hwnd)(HWND);
@@ -99,10 +106,58 @@ static struct Cfg {
     int log;
     int retryMs;
     int reloadAfter;
+    int signatureFallback;
     char processName[MAX_PATH];
-} C = { 1, 1, 2000, 5, "TrackIR5.exe" };
+} C = { 1, 1, 2000, 5, 1, "TrackIR5.exe" };
+
+// Diagnostics: log the first call to each pass-through export, and every change
+// in what NP_GetData / NP_GetDataEX return, so the log shows what the game
+// checks before it decides to connect.
+enum { DIAG_GETDATA, DIAG_GETDATAEX, DIAG_RECENTER, DIAG_GETPARAM, DIAG_SETPARAM, DIAG_PRIV, DIAG_COUNT };
+static bool g_diagSeen[DIAG_COUNT];
+static const char *g_diagName[DIAG_COUNT] = { "NP_GetData", "NP_GetDataEX", "NP_ReCenter",
+                                              "NP_GetParameter", "NP_SetParameter", "NPPriv_*" };
+static int g_lastDataResult = 0x7fffffff;
+static int g_lastDataStatus = 0x7fffffff;
+static short g_lastFrame = 0;
+static ULONGLONG g_frameChangedAt = 0;
+static bool g_frameStale = false;
+static INT_PTR g_lastDataExResult = (INT_PTR)0x7fffffff;
+
+static void logf(const char *fmt, ...);
+
+static void diagFirst(int which, const char *detail = "")
+{
+    if (g_diagSeen[which]) return;
+    g_diagSeen[which] = true;
+    logf("First call: %s %s", g_diagName[which], detail);
+}
+
+// Logs result/status changes and when the frame counter stops or resumes.
+static void diagData(NPRESULT r, const tir_data *d)
+{
+    ULONGLONG now = GetTickCount64();
+    int status = (r == NP_OK && d) ? d->status : -1;
+    if (r != g_lastDataResult || status != g_lastDataStatus) {
+        logf("NP_GetData = %d, status=%d, frame=%d", r, status, (r == NP_OK && d) ? d->frame : -1);
+        g_lastDataResult = r;
+        g_lastDataStatus = status;
+    }
+    if (r != NP_OK || !d) return;
+    if (d->frame != g_lastFrame) {
+        if (g_frameStale) logf("NP_GetData frames resumed (frame=%d)", d->frame);
+        g_lastFrame = d->frame;
+        g_frameChangedAt = now;
+        g_frameStale = false;
+    } else if (!g_frameStale && g_frameChangedAt && now - g_frameChangedAt > 3000) {
+        logf("NP_GetData frames stalled at %d for 3s", d->frame);
+        g_frameStale = true;
+    }
+}
 
 static bool g_connected = false;
+static HWND g_registeredHwnd = NULL;   // window TrackIR currently has registered through us
+static bool g_sigFallbackActive = false;
 static HANDLE g_trackirProc = NULL;
 static ULONGLONG g_lastTick = 0;
 static int g_replayFailures = 0;
@@ -137,6 +192,7 @@ static void loadConfig()
     C.retryMs = GetPrivateProfileIntA("Bridge", "RetryMs", 2000, CONFIG_FILE);
     if (C.retryMs < 250) C.retryMs = 250;
     C.reloadAfter = GetPrivateProfileIntA("Bridge", "ReloadAfterFailures", 5, CONFIG_FILE);
+    C.signatureFallback = GetPrivateProfileIntA("Bridge", "SignatureFallback", 1, CONFIG_FILE);
     GetPrivateProfileStringA("Bridge", "TrackIRProcess", "TrackIR5.exe", C.processName,
                              sizeof(C.processName), CONFIG_FILE);
 }
@@ -241,9 +297,11 @@ static bool replayHandshake()
     if (!R.mod || !G.hwndSet) return false;
 
     if (R.UnregisterWindowHandle) R.UnregisterWindowHandle();
+    g_registeredHwnd = NULL;
     NPRESULT r = R.RegisterWindowHandle ? R.RegisterWindowHandle(G.hwnd) : NP_ERR_DLL_NOT_FOUND;
     logf("Replay: RegisterWindowHandle(%p) = %d", (void *)G.hwnd, r);
     if (r != NP_OK) return false;
+    g_registeredHwnd = G.hwnd;
 
     if (G.flagsSet && R.RequestData) logf("Replay: RequestData(0x%04x) = %d", G.flags, R.RequestData(G.flags));
     if (G.profileSet && R.RegisterProgramProfileID)
@@ -311,7 +369,33 @@ NPRESULT NP_GetSignature(tir_signature *sig)
     Lock l;
     if (!loadReal() || !R.GetSignature) return NP_ERR_DLL_NOT_FOUND;
     NPRESULT r = R.GetSignature(sig);
-    logf("NP_GetSignature = %d", r);
+    if (!sig) return r;
+
+    // Games wait for TrackIR5's signature before connecting. If TrackIR5 is
+    // running but the genuine DLL still reports "Not Set", hand the game the
+    // standard signature so it connects; the replay logic handles the rest.
+    bool notSet = strncmp(sig->DllSignature, "Not Set", 7) == 0;
+    bool fallback = notSet && C.enabled && C.signatureFallback && trackIRRunning();
+    if (fallback) {
+        memset(sig, 0, sizeof(*sig));
+        memcpy(sig->DllSignature, kDllSignature, sizeof(kDllSignature));
+        memcpy(sig->AppSignature, kAppSignature, sizeof(kAppSignature));
+        r = NP_OK;
+    }
+    if (fallback != g_sigFallbackActive) {
+        logf(fallback ? "TrackIR5 is running but reports \"Not Set\"; returning the standard signature"
+                      : "Signature fallback no longer needed");
+        g_sigFallbackActive = fallback;
+    }
+
+    // Log the signature state whenever it changes, not on every poll.
+    static int lastState = -1;
+    int state = (r != NP_OK) ? 2 : (notSet ? 0 : 1);
+    if (state != lastState) {
+        logf("NP_GetSignature = %d, signature %s%s", r, notSet ? "Not Set" : "valid",
+             fallback ? " (fallback used)" : "");
+        lastState = state;
+    }
     return r;
 }
 
@@ -328,7 +412,9 @@ NPRESULT NP_ReCenter(void)
 {
     Lock l;
     if (!loadReal() || !R.ReCenter) return NP_ERR_DLL_NOT_FOUND;
-    return R.ReCenter();
+    NPRESULT r = R.ReCenter();
+    logf("NP_ReCenter = %d", r);
+    return r;
 }
 
 NPRESULT NP_RegisterWindowHandle(HWND hwnd)
@@ -339,9 +425,15 @@ NPRESULT NP_RegisterWindowHandle(HWND hwnd)
     G.hwndSet = true;
     if (!loadReal() || !R.RegisterWindowHandle) return handshakeResult(NP_ERR_DLL_NOT_FOUND);
     NPRESULT r = R.RegisterWindowHandle(hwnd);
-    g_connected = (r == NP_OK) && trackIRRunning();
+    // MSFS registers the same window twice at startup. The second call gets
+    // "already registered", but the first one is still live, so stay connected
+    // instead of forcing a needless reconnect.
+    bool sameWindowAgain = (r == NP_ERR_ALREADY_REGISTERED) && g_registeredHwnd == hwnd && g_connected;
+    if (r == NP_OK) g_registeredHwnd = hwnd;
+    g_connected = (r == NP_OK || sameWindowAgain) && trackIRRunning();
     g_lastTick = GetTickCount64();
-    logf("NP_RegisterWindowHandle(%p) = %d, connected=%d", (void *)hwnd, r, g_connected);
+    logf("NP_RegisterWindowHandle(%p) = %d%s, connected=%d", (void *)hwnd, r,
+         sameWindowAgain ? " (already registered to this window)" : "", g_connected);
     return handshakeResult(r);
 }
 
@@ -350,6 +442,7 @@ NPRESULT NP_UnregisterWindowHandle(void)
     Lock l;
     G.hwndSet = false;
     g_connected = false;
+    g_registeredHwnd = NULL;
     if (!R.mod || !R.UnregisterWindowHandle) return NP_OK;
     NPRESULT r = R.UnregisterWindowHandle();
     logf("NP_UnregisterWindowHandle = %d", r);
@@ -382,31 +475,44 @@ NPRESULT NP_GetData(tir_data *data)
 {
     Lock l;
     tick();
+    diagFirst(DIAG_GETDATA);
     if (!R.mod && !loadReal()) return NP_ERR_DLL_NOT_FOUND;
     if (!R.GetData) return NP_ERR_DLL_NOT_FOUND;
-    return R.GetData(data);
+    NPRESULT r = R.GetData(data);
+    diagData(r, data);
+    return r;
 }
 
 INT_PTR NP_GetDataEX(INT_PTR a, INT_PTR b, INT_PTR c, INT_PTR d)
 {
     Lock l;
     tick();
+    diagFirst(DIAG_GETDATAEX);
     if (!loadReal() || !R.GetDataEX) return NP_ERR_DLL_NOT_FOUND;
-    return R.GetDataEX(a, b, c, d);
+    INT_PTR r = R.GetDataEX(a, b, c, d);
+    if (r != g_lastDataExResult) {
+        logf("NP_GetDataEX = %lld", (long long)r);
+        g_lastDataExResult = r;
+    }
+    return r;
 }
 
 NPRESULT NP_GetParameter(DWORD *a, DWORD *b)
 {
     Lock l;
     if (!loadReal() || !R.GetParameter) return NP_ERR_DLL_NOT_FOUND;
-    return R.GetParameter(a, b);
+    NPRESULT r = R.GetParameter(a, b);
+    logf("NP_GetParameter = %d (%lu, %lu)", r, a ? *a : 0, b ? *b : 0);
+    return r;
 }
 
 NPRESULT NP_SetParameter(DWORD a, DWORD b)
 {
     Lock l;
     if (!loadReal() || !R.SetParameter) return NP_ERR_DLL_NOT_FOUND;
-    return R.SetParameter(a, b);
+    NPRESULT r = R.SetParameter(a, b);
+    logf("NP_SetParameter(%lu, %lu) = %d", a, b, r);
+    return r;
 }
 
 NPRESULT NP_StopCursor(void)
@@ -456,7 +562,14 @@ NPRESULT NP_StopDataTransmission(void)
     {                                                                      \
         Lock l;                                                            \
         if (!loadReal() || !R.field) return NP_ERR_DLL_NOT_FOUND;          \
-        return R.field(a, b, c, d);                                        \
+        INT_PTR r = R.field(a, b, c, d);                                   \
+        static bool seen = false;                                          \
+        static INT_PTR last = 0;                                           \
+        if (!seen || r != last)                                            \
+            logf("%s = %lld", #exportName, (long long)r);                  \
+        seen = true;                                                       \
+        last = r;                                                          \
+        return r;                                                          \
     }
 PASSTHRU(NPPriv_ClientNotify, Priv_ClientNotify)
 PASSTHRU(NPPriv_GetLastError, Priv_GetLastError)
