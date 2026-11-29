@@ -1,0 +1,36 @@
+PLEASE READ: ANTIVIRUS NOTICE
+
+NPClientBridge lets TrackIR connect to Microsoft Flight Simulator (and other
+64-bit TrackIR games) no matter which one you start first, and reconnects if
+TrackIR5 is closed and reopened mid-flight.
+
+To do that, this installer replaces NPClient64.dll in your TrackIR5 folder with
+a small proxy DLL. The original NaturalPoint DLL is kept next to it, renamed
+NPClient64_NP.dll, and the proxy passes all head tracking data through to it
+untouched.
+
+Why Your Antivirus May Complain
+-------------------------------
+Replacing another program's DLL is a technique that malware also uses, and this
+free tool is not code-signed. Some antivirus products may therefore warn about
+it or quarantine the DLL. This is a false positive.
+
+- The full source code is public: https://github.com/pchimbolo/NPClientBridge
+- You can check the files yourself at https://www.virustotal.com
+
+If Your Antivirus Quarantines The DLL
+-------------------------------------
+1. Restore the file from quarantine, or add an exclusion for your TrackIR5
+   folder.
+2. Run "Re-Apply After TrackIR Update" from the Start menu.
+
+Good To Know
+------------
+- Close the sim and any TrackIR games before continuing.
+- TrackIR software updates put the original DLL back. After a TrackIR update,
+  run "Re-Apply After TrackIR Update" from the Start menu.
+- The proxy affects every 64-bit TrackIR game, not just MSFS. Games with
+  anti-cheat may refuse to load it. Set Enabled=0 in
+  C:\ProgramData\NPClientBridge\NPClientBridge.ini, or uninstall from
+  Settings > Apps, to go back to the original behavior.
+- Uninstalling puts the original NaturalPoint DLL back.
